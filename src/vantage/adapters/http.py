@@ -126,16 +126,26 @@ class ScopedHttpClient(HttpClient):
                 import httpx
 
                 assert isinstance(client, httpx.AsyncClient)
-                resp = await client.request(method, url, headers=headers, content=body)
-                raw = resp.content[: self._max_body]
-                text = raw.decode(resp.encoding or "utf-8", "replace")
-                return FetchResult(
-                    url=str(resp.url),
-                    status=resp.status_code,
-                    headers={k: v for k, v in resp.headers.items()},
-                    body=text,
-                    elapsed_ms=(time.monotonic() - start) * 1000,
-                )
+                # Stream the response and stop once the body cap is reached, so a
+                # malicious/compromised target cannot exhaust memory with a
+                # multi-gigabyte or unbounded chunked body before truncation.
+                async with client.stream(method, url, headers=headers, content=body) as resp:
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.aiter_bytes():
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if total >= self._max_body:
+                            break
+                    raw = b"".join(chunks)[: self._max_body]
+                    text = raw.decode(resp.encoding or "utf-8", "replace")
+                    return FetchResult(
+                        url=str(resp.url),
+                        status=resp.status_code,
+                        headers={k: v for k, v in resp.headers.items()},
+                        body=text,
+                        elapsed_ms=(time.monotonic() - start) * 1000,
+                    )
             except Exception as exc:
                 return FetchResult(
                     url, 0, {}, "", (time.monotonic() - start) * 1000, error=str(exc)

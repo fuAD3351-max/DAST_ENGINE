@@ -19,7 +19,7 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from vantage.domain.target import ScopeRule, ScopeRuleKind, Target
 
@@ -38,7 +38,8 @@ class _ParsedUrl:
     scheme: str
     host: str
     port: int
-    path: str
+    path: str  # raw path as sent on the wire
+    norm_path: str  # percent-decoded, dot-segment-resolved (what the server sees)
     method: str | None
 
 
@@ -57,7 +58,54 @@ def _parse(url: str, method: str | None) -> _ParsedUrl | None:
         return None
     if port == 0:
         return None
-    return _ParsedUrl(scheme, host, port, parts.path or "/", method.upper() if method else None)
+    raw_path = parts.path or "/"
+    return _ParsedUrl(
+        scheme,
+        host,
+        port,
+        raw_path,
+        _normalize_path(raw_path),
+        method.upper() if method else None,
+    )
+
+
+def _normalize_path(path: str) -> str:
+    """Percent-decode and resolve ``.``/``..`` segments.
+
+    Scope decisions must be made on the resource the *server* will resolve, not
+    on the raw bytes, otherwise an EXCLUDE on ``/admin/`` is trivially evaded
+    with ``/x/../admin/`` or ``/x/%2e%2e/admin/``. Decoding is applied a few
+    times to defeat double-encoding; an encoded slash (%2f) is treated as a
+    separator, which only ever makes the gate stricter.
+    """
+    decoded = path
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    segments: list[str] = []
+    for seg in decoded.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(seg)
+    normalized = "/" + "/".join(segments)
+    if len(segments) and decoded.endswith(("/", "/.", "/..")) and not normalized.endswith("/"):
+        normalized += "/"
+    return normalized
+
+
+def _path_prefix_matches(path: str, prefix: str) -> bool:
+    """Segment-aware prefix match so ``/api`` does not match ``/api-secret``."""
+    if prefix in ("", "/"):
+        return path.startswith("/")
+    if not path.startswith(prefix):
+        return False
+    return len(path) == len(prefix) or prefix.endswith("/") or path[len(prefix)] == "/"
 
 
 def _host_matches(rule_host: str, host: str) -> bool:
@@ -94,16 +142,42 @@ def _is_private_literal(host: str) -> bool:
     )
 
 
-def _rule_allows_private(rule: ScopeRule) -> bool:
-    # A rule whose host is itself a private literal/CIDR is an explicit opt-in.
-    return _is_private_literal(rule.host) or "/" in rule.host
+def _network_is_private(net: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    return (
+        net.is_private
+        or net.is_loopback
+        or net.is_link_local
+        or net.is_reserved
+        or net.is_multicast
+        or net.is_unspecified
+    )
+
+
+def _rule_opts_into_private(
+    rule: ScopeRule, host_addr: ipaddress.IPv4Address | ipaddress.IPv6Address
+) -> bool:
+    """True only if this rule *explicitly* names the private target ``host_addr``.
+
+    A broad or public CIDR (``0.0.0.0/0``, a routable range used for network
+    scanning, ...) must never count as an opt-in to internal addresses — only a
+    rule whose host is the private literal itself or a CIDR confined to private
+    address space does.
+    """
+    rh = rule.host
+    try:
+        if "/" in rh:
+            net = ipaddress.ip_network(rh, strict=False)
+            return host_addr in net and _network_is_private(net)
+        # A bare literal host equal to this (already-private) address.
+        return ipaddress.ip_address(rh) == host_addr
+    except ValueError:
+        return False
 
 
 class ScopeEngine:
     def __init__(self, target: Target) -> None:
         self._rules = list(target.scope_rules)
         self._authorized = target.is_authorized()
-        self._private_optin = any(_rule_allows_private(r) for r in self._rules)
 
     @classmethod
     def from_rules(cls, rules: list[ScopeRule], *, authorized: bool = True) -> ScopeEngine:
@@ -116,10 +190,9 @@ class ScopeEngine:
         obj = cls.__new__(cls)
         obj._rules = list(rules)
         obj._authorized = authorized
-        obj._private_optin = any(_rule_allows_private(r) for r in rules)
         return obj
 
-    def _rule_matches(self, rule: ScopeRule, u: _ParsedUrl) -> bool:
+    def _rule_matches(self, rule: ScopeRule, u: _ParsedUrl, path: str) -> bool:
         if u.scheme not in rule.schemes:
             return False
         if not _host_matches(rule.host, u.host):
@@ -129,13 +202,23 @@ class ScopeEngine:
                 return False
         elif u.port != _DEFAULT_PORTS.get(u.scheme, -1):
             return False
-        if not u.path.startswith(rule.path_prefix):
+        if not _path_prefix_matches(path, rule.path_prefix):
             return False
-        if rule.path_regex is not None and not re.search(rule.path_regex, u.path):
+        if rule.path_regex is not None and not re.search(rule.path_regex, path):
             return False
         return not (
             rule.methods is not None and u.method is not None and u.method not in rule.methods
         )
+
+    def _excluded(self, rule: ScopeRule, u: _ParsedUrl) -> bool:
+        # An exclude fires on either the raw OR the normalized path, so neither
+        # dot-segments nor percent-encoding can dodge it.
+        return self._rule_matches(rule, u, u.path) or self._rule_matches(rule, u, u.norm_path)
+
+    def _included(self, rule: ScopeRule, u: _ParsedUrl) -> bool:
+        # Includes are judged on the normalized path (the resource the server
+        # actually serves), so encoding tricks cannot widen scope.
+        return self._rule_matches(rule, u, u.norm_path)
 
     def check(self, url: str, method: str | None = None) -> ScopeDecision:
         if not self._authorized:
@@ -145,18 +228,26 @@ class ScopeEngine:
         if u is None:
             return ScopeDecision(False, f"unparseable or portless url: {url!r}")
 
-        if _is_private_literal(u.host) and not self._private_optin:
-            return ScopeDecision(
-                False, f"private/loopback address {u.host} not explicitly in scope"
+        if _is_private_literal(u.host):
+            host_addr = ipaddress.ip_address(u.host)
+            opted_in = any(
+                rule.kind is ScopeRuleKind.INCLUDE
+                and self._included(rule, u)
+                and _rule_opts_into_private(rule, host_addr)
+                for rule in self._rules
             )
+            if not opted_in:
+                return ScopeDecision(
+                    False, f"private/loopback address {u.host} not explicitly in scope"
+                )
 
         # Exclude rules first: any match refuses.
         for idx, rule in enumerate(self._rules):
-            if rule.kind is ScopeRuleKind.EXCLUDE and self._rule_matches(rule, u):
+            if rule.kind is ScopeRuleKind.EXCLUDE and self._excluded(rule, u):
                 return ScopeDecision(False, f"excluded by rule #{idx}", idx)
 
         for idx, rule in enumerate(self._rules):
-            if rule.kind is ScopeRuleKind.INCLUDE and self._rule_matches(rule, u):
+            if rule.kind is ScopeRuleKind.INCLUDE and self._included(rule, u):
                 return ScopeDecision(True, f"included by rule #{idx}", idx)
 
         return ScopeDecision(False, "not covered by any include rule")

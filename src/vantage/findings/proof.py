@@ -162,9 +162,15 @@ class ProofEngine:
     """
 
     def __init__(self, signing_key: str | None = None) -> None:
-        self._key = (
-            signing_key if signing_key is not None else os.environ.get("VANTAGE_EVIDENCE_KEY")
-        )
+        key = signing_key if signing_key is not None else os.environ.get("VANTAGE_EVIDENCE_KEY")
+        # A blank/whitespace key must never silently downgrade to "unsigned":
+        # that would produce bundles that claim no tamper-evidence by accident.
+        if key is not None and not key.strip():
+            raise ValueError(
+                "evidence signing key must be non-empty; leave it unset "
+                "(None / unset VANTAGE_EVIDENCE_KEY) to build unsigned bundles"
+            )
+        self._key = key
 
     def build(self, finding: UnifiedFinding) -> ProofOfVulnerability:
         markers = sorted({m for ev in finding.evidence for m in ev.matched})
@@ -201,15 +207,33 @@ class ProofEngine:
         return proof
 
     def verify(self, proof: ProofOfVulnerability) -> bool:
-        """Independently verify a bundle's integrity (and signature if signed)."""
+        """Independently verify a bundle.
+
+        ``integrity_sha256`` is a *keyless* digest: because anyone can recompute
+        it over the canonical content, it detects only accidental change, never
+        deliberate tampering. Tamper-evidence comes solely from the HMAC.
+
+        Therefore, when this engine holds a signing key, it REQUIRES a valid
+        HMAC and never consults the bundle's own ``signed`` flag — that flag is
+        attacker-controllable and is excluded from both digests, so trusting it
+        allowed a strip-downgrade attack (flip ``signed`` to ``False``, recompute
+        the keyless digest, and any mutated field would still "verify"). Without
+        a key, only accidental integrity can be attested.
+        """
         if hashlib.sha256(_canonical(proof)).hexdigest() != proof.integrity_sha256:
             return False
-        if proof.signed:
-            if not self._key or proof.signature_hmac_sha256 is None:
+        if self._key:
+            # Tamper-evidence: a key-holder REQUIRES a valid HMAC, never trusting
+            # the attacker-controllable `signed` flag (which the strip-downgrade
+            # attack flipped to False to skip this branch entirely).
+            if proof.signature_hmac_sha256 is None:
                 return False
             expected = hmac.new(self._key.encode(), _canonical(proof), hashlib.sha256).hexdigest()
             return hmac.compare_digest(expected, proof.signature_hmac_sha256)
-        return True
+        # Keyless verifier: it cannot validate a signature, so it must refuse any
+        # bundle that carries or claims one rather than vouch for it on the
+        # (publicly recomputable) integrity digest alone.
+        return proof.signature_hmac_sha256 is None and not proof.signed
 
 
 CONFIRMED_VERDICTS = frozenset({ProofVerdict.CONFIRMED, ProofVerdict.CORROBORATED})

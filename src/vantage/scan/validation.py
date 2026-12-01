@@ -86,6 +86,15 @@ def _url_of(obs: Observation) -> str:
     return f"{loc.scheme}://{loc.host}:{loc.port}{loc.path}"
 
 
+def _header(headers: dict[str, str], name: str) -> str | None:
+    """Case-insensitive header lookup."""
+    name = name.lower()
+    for key, value in headers.items():
+        if key.lower() == name:
+            return value
+    return None
+
+
 class ConfigReverifyStrategy(ValidationStrategy):
     """Deterministically re-check configuration findings by re-fetching.
 
@@ -105,7 +114,11 @@ class ConfigReverifyStrategy(ValidationStrategy):
     def handles(self, observation: Observation) -> bool:
         return observation.vuln_class in self._CATEGORIES
 
+    _CORS_PROBE_ORIGIN: ClassVar[str] = "https://vantage-cors-probe.invalid"
+
     async def validate(self, observation: Observation, prober: Prober) -> ValidationResult:
+        if observation.vuln_class == "cors_misconfiguration":
+            return await self._validate_cors(observation, prober)
         resp = await prober.get(_url_of(observation))
         header_names = {k.lower() for k in resp.headers}
         still_present = self._condition_holds(observation, resp, header_names)
@@ -127,6 +140,58 @@ class ConfigReverifyStrategy(ValidationStrategy):
             Verdict.REFUTED, Confidence.FALSE_POSITIVE, ev, "condition not reproduced"
         )
 
+    async def _validate_cors(self, observation: Observation, prober: Prober) -> ValidationResult:
+        """Re-verify CORS by actually sending a cross-origin request.
+
+        A CORS weakness only manifests under an ``Origin`` header, so the old
+        presence-only check (and sending no Origin) both missed real reflections
+        and confirmed benign static policies. We send a unique attacker-style
+        Origin and confirm only the two unambiguous misconfigurations: the server
+        reflecting our arbitrary Origin, or ``*`` together with credentials.
+        """
+        resp = await prober.get(_url_of(observation), headers={"Origin": self._CORS_PROBE_ORIGIN})
+        acao = (_header(resp.headers, "access-control-allow-origin") or "").strip()
+        acac = (_header(resp.headers, "access-control-allow-credentials") or "").strip().lower()
+        reflected = acao == self._CORS_PROBE_ORIGIN
+        wildcard_with_creds = acao == "*" and acac == "true"
+        confirmed = reflected or wildcard_with_creds
+        ev = Evidence(
+            kind=EvidenceKind.VALIDATION_RESULT,
+            engine_id="vantage-validator",
+            summary=(
+                "Re-verified cors_misconfiguration with a cross-origin probe: "
+                + (
+                    "arbitrary Origin reflected"
+                    if reflected
+                    else "wildcard origin with credentials"
+                    if wildcard_with_creds
+                    else "no unsafe CORS response reproduced"
+                )
+            ),
+            response=HttpMessage(
+                status=resp.status,
+                url=resp.url,
+                headers={k: v for k, v in resp.headers.items()},
+            ),
+            data={"category": "cors_misconfiguration", "probe_origin": self._CORS_PROBE_ORIGIN},
+        )
+        if confirmed:
+            return ValidationResult(
+                Verdict.CONFIRMED,
+                Confidence.CONFIRMED,
+                ev,
+                "arbitrary Origin reflected or wildcard+credentials",
+            )
+        # Not reproduced under a benign probe. Do NOT refute to FALSE_POSITIVE: a
+        # server that reflects only specific origins would be wrongly dismissed.
+        # Leave the finding's original confidence untouched.
+        return ValidationResult(
+            Verdict.INCONCLUSIVE,
+            observation.confidence,
+            ev,
+            "no origin reflection or wildcard+credentials under benign probe",
+        )
+
     def _condition_holds(
         self, obs: Observation, resp: ProbeResponse, header_names: set[str]
     ) -> bool:
@@ -140,14 +205,20 @@ class ConfigReverifyStrategy(ValidationStrategy):
                 k for k in header_names
             }
         if cat == "insecure_cookie":
-            set_cookie = resp.headers.get("set-cookie", "") or resp.headers.get("Set-Cookie", "")
-            return "secure" not in set_cookie.lower() or "httponly" not in set_cookie.lower()
+            set_cookie = _header(resp.headers, "set-cookie")
+            if not set_cookie:
+                # No cookie on the fresh response: nothing to re-confirm, so the
+                # insecure-cookie condition does NOT hold (previously this
+                # vacuously "confirmed" because "secure" is absent from "").
+                return False
+            low = set_cookie.lower()
+            # Missing ANY hardening attribute still counts (incl. SameSite, which
+            # the old check ignored and so demoted valid findings to FP).
+            return any(attr not in low for attr in ("secure", "httponly", "samesite"))
         if cat == "directory_listing":
             body = resp.body.lower()
             return "index of /" in body or "<title>directory listing" in body
-        if cat == "cors_misconfiguration":
-            acao = header_names
-            return "access-control-allow-origin" in acao
+        # cors_misconfiguration is handled by _validate_cors (needs an Origin probe).
         return False
 
 

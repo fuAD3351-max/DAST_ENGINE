@@ -59,47 +59,138 @@ class LicensePolicy:
     }
 
     def classify(self, license_id: str) -> PolicyDecision:
-        """Classify a single SPDX id.
+        """Classify a (possibly compound) SPDX license expression.
 
-        Compound expressions are handled conservatively: for ``A OR B`` the most
-        permissive operand wins (the distributor may pick it); for ``A AND B``
-        the most restrictive operand wins (both obligations apply).
+        Parentheses and SPDX operator precedence (``WITH`` > ``AND`` > ``OR``)
+        are honoured by a real recursive-descent parse, so a RED operand that is
+        ``AND``-ed with a parenthesised ``OR`` group cannot be discarded as the
+        "most permissive" choice. For an ``OR`` the most permissive operand wins
+        (the distributor may elect it); for an ``AND`` the most restrictive wins
+        (every operand's obligations apply). A malformed expression degrades to a
+        single unknown leaf rather than mis-parsing.
         """
         raw = (license_id or "").strip()
         if not raw:
             return PolicyDecision(license_id, LicenseClass.UNKNOWN, self._unknown_action, "empty")
+        parser = _ExprParser(_tokenize(raw), self)
+        try:
+            cls, reason = parser.parse()
+        except _ParseError:
+            cls = self._leaf_class(raw)
+            reason = "unparseable expression -> leaf lookup"
+        return PolicyDecision(raw, cls, self._action_for(cls), reason)
 
-        upper = raw.upper()
-        if " OR " in upper:
-            parts = [self.classify(p) for p in _split(raw, " OR ")]
-            best = min(parts, key=lambda d: _severity(d.license_class))
-            return PolicyDecision(
-                raw, best.license_class, best.action, f"OR -> most permissive: {best.license_id}"
-            )
-        if " AND " in upper:
-            parts = [self.classify(p) for p in _split(raw, " AND ")]
-            worst = max(parts, key=lambda d: _severity(d.license_class))
-            return PolicyDecision(
-                raw,
-                worst.license_class,
-                worst.action,
-                f"AND -> most restrictive: {worst.license_id}",
-            )
+    def _action_for(self, cls: LicenseClass) -> str:
+        if cls is LicenseClass.UNKNOWN:
+            return self._unknown_action
+        return self._ACTION_BY_CLASS[cls]
 
-        cls = self._spdx_to_class.get(raw.lower())
-        if cls is None:
-            return PolicyDecision(
-                raw, LicenseClass.UNKNOWN, self._unknown_action, "not in policy table"
-            )
-        return PolicyDecision(raw, cls, self._ACTION_BY_CLASS[cls], "policy table")
+    def _leaf_class(self, leaf: str) -> LicenseClass:
+        base = leaf
+        low = leaf.lower()
+        if " with " in low:  # classify the base license of "A WITH exception"
+            base = leaf[: low.index(" with ")]
+        base = base.strip().strip("()").strip()
+        return self._spdx_to_class.get(base.lower(), LicenseClass.UNKNOWN)
 
 
-def _split(expr: str, sep: str) -> list[str]:
-    # Case-insensitive split on the separator, tolerating surrounding parens.
-    import re
+class _ParseError(Exception):
+    pass
 
-    parts = re.split(re.escape(sep), expr, flags=re.IGNORECASE)
-    return [p.strip().strip("()").strip() for p in parts if p.strip()]
+
+def _tokenize(expr: str) -> list[str]:
+    tokens: list[str] = []
+    buf = ""
+    for ch in expr:
+        if ch in "()":
+            if buf.strip():
+                tokens.append(buf.strip())
+            buf = ""
+            tokens.append(ch)
+        elif ch.isspace():
+            if buf.strip():
+                tokens.append(buf.strip())
+            buf = ""
+        else:
+            buf += ch
+    if buf.strip():
+        tokens.append(buf.strip())
+    return tokens
+
+
+_OPERATORS = {"AND", "OR", "WITH"}
+
+
+class _ExprParser:
+    """Recursive-descent parser for SPDX expressions.
+
+    Grammar (lowest precedence first)::
+
+        or_expr  := and_expr ( "OR"  and_expr )*
+        and_expr := factor   ( "AND" factor   )*
+        factor   := "(" or_expr ")" | LICENSE ( "WITH" EXCEPTION )?
+    """
+
+    def __init__(self, tokens: list[str], policy: LicensePolicy) -> None:
+        self._t = tokens
+        self._i = 0
+        self._p = policy
+
+    def parse(self) -> tuple[LicenseClass, str]:
+        cls, reason = self._or()
+        if self._i != len(self._t):
+            raise _ParseError
+        return cls, reason
+
+    def _peek(self) -> str | None:
+        return self._t[self._i] if self._i < len(self._t) else None
+
+    def _advance(self) -> str | None:
+        tok = self._peek()
+        self._i += 1
+        return tok
+
+    def _or(self) -> tuple[LicenseClass, str]:
+        cls, reason = self._and()
+        while (self._peek() or "").upper() == "OR":
+            self._advance()
+            rcls, _ = self._and()
+            if _severity(rcls) < _severity(cls):  # most permissive wins
+                cls = rcls
+            reason = "OR -> most permissive"
+        return cls, reason
+
+    def _and(self) -> tuple[LicenseClass, str]:
+        cls, reason = self._factor()
+        while (self._peek() or "").upper() == "AND":
+            self._advance()
+            rcls, _ = self._factor()
+            if _severity(rcls) > _severity(cls):  # most restrictive wins
+                cls = rcls
+            reason = "AND -> most restrictive"
+        return cls, reason
+
+    def _factor(self) -> tuple[LicenseClass, str]:
+        tok = self._peek()
+        if tok is None:
+            raise _ParseError
+        if tok == "(":
+            self._advance()
+            cls, reason = self._or()
+            if self._peek() != ")":
+                raise _ParseError
+            self._advance()
+            return cls, reason
+        if tok == ")" or tok.upper() in _OPERATORS:
+            raise _ParseError
+        self._advance()  # consume the license id
+        if (self._peek() or "").upper() == "WITH":
+            self._advance()
+            exc = self._advance()  # consume the exception id
+            if exc is None or exc in ("(", ")") or exc.upper() in _OPERATORS:
+                raise _ParseError
+        cls = self._p._spdx_to_class.get(tok.lower(), LicenseClass.UNKNOWN)
+        return cls, ("policy table" if cls is not LicenseClass.UNKNOWN else "not in policy table")
 
 
 _SEVERITY = {
