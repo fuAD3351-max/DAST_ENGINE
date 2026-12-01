@@ -131,14 +131,27 @@
             <option value="spa">SPA</option><option value="rest_api">REST API</option>
             <option value="graphql_api">GraphQL</option>
           </select></div>
-        <div><label class="toggle"><input type="checkbox" id="tAuth" /> I am authorized</label></div>
         <button class="action" type="submit">Create target</button>
       </form>
-      <p class="small muted" style="margin-top:8px">Authorized testing only. Scans of an unauthorized target are refused.</p>
+      <p class="small muted" style="margin-top:8px">Authorized testing only. A target is <b>unverified</b> until you
+      prove you control the host — there is no self-authorization. Scans of an unverified target are refused.</p>
+      <div id="verifyBox" class="panel hidden" style="margin-top:12px;background:var(--info-bg)">
+        <h3>Verify ownership of <span id="verifyHost" class="mono"></span></h3>
+        <p class="small">Prove control by ONE of:</p>
+        <div class="kv"><b>HTTP file:</b> serve this token at
+          <code id="verifyUrl"></code></div>
+        <div class="kv"><b>DNS TXT:</b> add a TXT record <code id="verifyDns"></code></div>
+        <div class="kv" style="margin-top:6px"><b>Token:</b> <code id="verifyToken"></code></div>
+        <div style="margin-top:10px">
+          <select id="verifyMethod"><option value="http_file">HTTP file</option><option value="dns_txt">DNS TXT</option></select>
+          <button class="action" id="verifyBtn" data-target="">Verify ownership</button>
+          <span id="verifyStatus" class="small"></span>
+        </div>
+      </div>
     </div>
     <div class="panel">
       <h2>Targets</h2>
-      <table><thead><tr><th>Name</th><th>Base URL</th><th>Authorized</th><th>Scan</th></tr></thead>
+      <table><thead><tr><th>Name</th><th>Base URL</th><th>Verified</th><th>Scan</th></tr></thead>
       <tbody id="targetsBody"><tr><td colspan="4" class="muted small">No targets yet.</td></tr></tbody></table>
     </div>
   </section>
@@ -259,22 +272,65 @@ function renderTargets() {
   const b = $('#targetsBody');
   if (!state.targets.length) { b.innerHTML = '<tr><td colspan="4" class="muted small">No targets yet.</td></tr>'; return; }
   b.innerHTML = state.targets.map(t => `<tr><td>${esc(t.name)}</td><td class="mono small">${esc((t.base_urls||[])[0]||'')}</td>
-    <td>${t.authorized?'✓':'✗'}</td>
-    <td>${t.authorized?`<button class="ghost" data-scan="${esc(t.id)}">Scan</button>`:'<span class="muted small">authorize first</span>'}</td></tr>`).join('');
+    <td>${t.authorized?'<span class="verdict confirmed">verified</span>':'<span class="verdict reported">unverified</span>'}</td>
+    <td>${t.authorized
+        ? `<button class="ghost" data-scan="${esc(t.id)}">Scan</button>`
+        : `<button class="ghost" data-verify="${esc(t.id)}">Verify ownership</button>`}</td></tr>`).join('');
   $$('#targetsBody [data-scan]').forEach(btn => btn.addEventListener('click', () => startScan(btn.dataset.scan)));
+  $$('#targetsBody [data-verify]').forEach(btn => btn.addEventListener('click', () => showVerify(btn.dataset.verify)));
+}
+
+function showVerify(targetId) {
+  const t = state.targets.find(x => x.id === targetId);
+  if (!t || !t.verification) return;
+  const v = t.verification;
+  $('#verifyHost').textContent = (t.base_urls||[])[0] || '';
+  $('#verifyUrl').textContent = v.http_url || '';
+  $('#verifyDns').textContent = v.dns_record || '';
+  $('#verifyToken').textContent = v.token || '';
+  $('#verifyBtn').dataset.target = targetId;
+  $('#verifyStatus').textContent = '';
+  $('#verifyBox').classList.remove('hidden');
+  $('#verifyBox').scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+
+async function verifyOwnership() {
+  const targetId = $('#verifyBtn').dataset.target;
+  const method = $('#verifyMethod').value;
+  if (!targetId) return;
+  if (!state.live) {
+    $('#verifyStatus').innerHTML = ' <span class="verdict reported">preview: connect to a live control plane to verify against the host</span>';
+    return;
+  }
+  $('#verifyStatus').textContent = ' verifying…';
+  try {
+    const r = await api(`/targets/${targetId}/verify`, {method:'POST', body:JSON.stringify({method})});
+    if (r.authorized) {
+      const t = state.targets.find(x => x.id === targetId); if (t) t.authorized = true;
+      $('#verifyStatus').innerHTML = ' <span class="verdict confirmed">verified ✓</span>';
+      $('#verifyBox').classList.add('hidden');
+      renderTargets();
+    }
+  } catch (err) {
+    $('#verifyStatus').innerHTML = ' <span class="verdict disputed">'+esc(err.message)+'</span>';
+  }
 }
 
 // ---- Actions --------------------------------------------------------------
 async function createTarget(e) {
   e.preventDefault();
-  const body = { name: $('#tName').value, base_urls: [$('#tUrl').value], kind: $('#tKind').value, authorized: $('#tAuth').checked };
+  const body = { name: $('#tName').value, base_urls: [$('#tUrl').value], kind: $('#tKind').value };
   if (!state.live) {
-    const t = { id:'local-'+Date.now(), name:body.name, base_urls:body.base_urls, authorized:body.authorized };
-    state.targets.push(t); renderTargets(); return;
+    const t = { id:'local-'+Date.now(), name:body.name, base_urls:body.base_urls, authorized:false,
+      verification:{ http_url:body.base_urls[0].replace(/\/?$/,'')+'/.well-known/vantage-verification.txt',
+        dns_record:'TXT vantage-site-verification=…', token:'vantage-site-verification=…' } };
+    state.targets.push(t); renderTargets(); showVerify(t.id); return;
   }
-  try { const r = await api('/targets', {method:'POST', body:JSON.stringify(body)});
-    state.targets.push({id:r.id, name:body.name, base_urls:body.base_urls, authorized:r.authorized}); renderTargets(); }
-  catch (err) { alert('Create target failed: '+err.message); }
+  try {
+    const r = await api('/targets', {method:'POST', body:JSON.stringify(body)});
+    const t = { id:r.id, name:body.name, base_urls:body.base_urls, authorized:r.authorized, verification:r.verification };
+    state.targets.push(t); renderTargets(); showVerify(t.id);
+  } catch (err) { alert('Create target failed: '+err.message); }
 }
 async function startScan(targetId) {
   const profile = 'standard';
@@ -300,6 +356,7 @@ $('#themeBtn').addEventListener('click', () => {
 });
 try { const saved = localStorage.getItem('vantage-theme'); if (saved) document.documentElement.setAttribute('data-theme', saved); } catch {}
 $('#targetForm').addEventListener('submit', createTarget);
+$('#verifyBtn').addEventListener('click', verifyOwnership);
 $('#confirmedOnly').addEventListener('change', () => { if (state.lastReport) renderFindings(state.lastReport); });
 
 // ---- Boot -----------------------------------------------------------------

@@ -110,6 +110,10 @@ class Target(VantageModel):
     scope_rules: list[ScopeRule] = Field(default_factory=list)
     rate_limits: RateLimits = Field(default_factory=RateLimits)
     authorization: AuthorizationRecord | None = None
+    verification_token: str | None = Field(
+        default=None,
+        description="Server-issued token the requester must publish on the host to prove control.",
+    )
     api_definitions: list[str] = Field(
         default_factory=list, description="OpenAPI/GraphQL/WSDL locations (URL or artifact ref)"
     )

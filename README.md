@@ -7,8 +7,11 @@ open-source security engines and a proprietary intelligence layer — so users s
 **one product and one finding per issue**, not a pile of scanner outputs.
 
 > ⚖️ **Authorized use only.** Vantage is a defensive product. Only test systems
-> you own or are explicitly authorized to assess. Targets require an
-> authorization record; the CLI refuses to scan without `--authorize`.
+> you own or are explicitly authorized to assess. A target is authorized by
+> **proving control of the host** (an HTTP well-known file or DNS TXT token —
+> like Google Search Console / ACME), or by an **audited admin attestation**
+> for internal assets. There is no self-asserted "I am authorized" checkbox.
+> See **[docs/authorization.md](docs/authorization.md)**.
 
 > 🏷️ Open-source during development; intended to move to a closed, commercial
 > license later. The architecture and license-governance layer assume a
@@ -75,9 +78,15 @@ vantage license check           # license governance build gate
 vantage engine list             # all engines, license class, usability
 vantage engine detect           # which engine binaries are installed (Kali/host)
 
-# Scan a target you are authorized to test (native engines only shown here):
-vantage scan https://target.you.own/ --authorize --profile standard \
-    --sandbox local --format markdown
+# Prove you control a remote host, then scan it (real authorization):
+vantage target challenge https://target.you.own/     # issues a token + instructions
+#   ...publish the token at /.well-known/vantage-verification.txt (or DNS TXT)...
+vantage target verify https://target.you.own/ --token 'vantage-site-verification=...'
+vantage scan https://target.you.own/ --ownership-token 'vantage-site-verification=...' \
+    --profile standard --sandbox local --format markdown
+
+# For a host you own/administer locally, operator attestation is enough:
+vantage scan http://127.0.0.1:3000/ --authorize --sandbox local
 ```
 
 `--sandbox`: `auto` (docker if present, else local) · `docker` (hardened
@@ -104,21 +113,28 @@ build step, no CDN, works air-gapped. Start the API and open it:
 uvicorn vantage.api.app:app --host 0.0.0.0 --port 8080
 # then browse to http://127.0.0.1:8080/  (also at /ui)
 ```
-It shows the license-governed engine registry, lets you create authorized
-targets and launch scans, and renders findings with severity, risk, and the
-Proof-of-Vulnerability verdict per finding (with a "Confirmed only" toggle).
+It shows the license-governed engine registry, registers a target then walks
+you through **proving ownership** of it (publish the issued token, click
+Verify) before any scan can start, and renders findings with severity, risk,
+and the Proof-of-Vulnerability verdict per finding (with a "Confirmed only"
+toggle).
 
 ## Control plane (API)
 
 ```bash
 uvicorn vantage.api.app:app --host 0.0.0.0 --port 8080
-# POST /targets {name, base_urls, authorized:true} → id
-# POST /scans   {target_id, profile}               → scan_id + summary
+# POST /targets {name, base_urls}          → id + ownership-verification challenge (token)
+#   (publish the token at /.well-known/vantage-verification.txt or as a DNS TXT record)
+# POST /targets/{id}/verify {method}       → authorizes IFF the token is observed on the host
+# POST /targets/{id}/attest {admin_token, actor, reference}
+#                                          → audited admin authorization for an internal asset
+# POST /scans   {target_id, profile}       → scan_id + summary (403 unless target is authorized)
 # GET  /scans/{id}/report?fmt=json|sarif|markdown
-# GET  /engines                                     → license-governed catalog
+# GET  /engines                            → license-governed catalog
 ```
 
-Environment: `VANTAGE_SANDBOX`, `VANTAGE_AUTODETECT`, `VANTAGE_DATABASE_URL`.
+Environment: `VANTAGE_SANDBOX`, `VANTAGE_AUTODETECT`, `VANTAGE_DATABASE_URL`,
+`VANTAGE_ADMIN_TOKEN` (required to use the admin-attestation path).
 
 ## Deployment
 

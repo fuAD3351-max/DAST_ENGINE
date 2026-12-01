@@ -32,9 +32,13 @@ app = typer.Typer(
 engine_app = typer.Typer(help="Engine registry operations.", no_args_is_help=True)
 license_app = typer.Typer(help="License governance operations.", no_args_is_help=True)
 ai_app = typer.Typer(help="On-premise AI layer operations.", no_args_is_help=True)
+target_app = typer.Typer(
+    help="Target registration and ownership verification.", no_args_is_help=True
+)
 app.add_typer(engine_app, name="engine")
 app.add_typer(license_app, name="license")
 app.add_typer(ai_app, name="ai")
+app.add_typer(target_app, name="target")
 
 DEFAULT_POLICY = "third_party/policy/license-policy.yaml"
 DEFAULT_INVENTORY = "third_party/inventory/third_party_inventory.yaml"
@@ -439,6 +443,60 @@ def ai_info() -> None:
         typer.echo("(Model/runtime not reachable — install the model or start the daemon.)")
 
 
+@target_app.command("challenge")
+def target_challenge(
+    url: Annotated[str, typer.Argument(help="Base URL of the target to claim")],
+    method: Annotated[str, typer.Option(help="http_file | dns_txt")] = "http_file",
+) -> None:
+    """Issue an ownership-verification token for a target.
+
+    Publish the token on the host (HTTP well-known file or DNS TXT), then prove
+    control with 'vantage target verify'. This is how you authorize a remote
+    host you administer: there is no self-asserted 'trust me' flag for a domain
+    you cannot prove you control.
+    """
+    from vantage.scope.verification import challenge_for, new_token
+
+    token = new_token()
+    challenge = challenge_for(url, token)
+    typer.secho(f"Ownership challenge for {url}", fg=typer.colors.CYAN, bold=True)
+    typer.echo("")
+    typer.echo(challenge.instructions)
+    typer.echo("")
+    typer.echo("Once published, verify with:")
+    typer.secho(
+        f"  vantage target verify {url} --token '{token}' --method {method}",
+        fg=typer.colors.GREEN,
+    )
+
+
+@target_app.command("verify")
+def target_verify(
+    url: Annotated[str, typer.Argument(help="Base URL of the target to verify")],
+    token: Annotated[str, typer.Option(help="Token issued by 'vantage target challenge'")],
+    method: Annotated[str, typer.Option(help="http_file | dns_txt")] = "http_file",
+) -> None:
+    """Prove control of a target by observing its published token.
+
+    On success the target is authorized by verified ownership — a far stronger
+    claim than a checkbox. The result is what the scanner trusts.
+    """
+    from vantage.scope.verification import TargetVerifier
+
+    result = asyncio.run(TargetVerifier().verify(url, token, method))
+    if result.verified and result.method is not None:
+        typer.secho(f"Verified ({result.method.value}): {result.detail}", fg=typer.colors.GREEN)
+        typer.echo("")
+        typer.echo("Ownership proven — you may now scan this host:")
+        typer.secho(
+            f"  vantage scan {url} --ownership-token '{token}' --method {method}",
+            fg=typer.colors.GREEN,
+        )
+    else:
+        typer.secho(f"Not verified: {result.detail}", fg=typer.colors.RED)
+        raise typer.Exit(code=2)
+
+
 @app.command("scan")
 def scan_run(
     url: Annotated[list[str], typer.Argument(help="Base URL(s) to scan")],
@@ -448,9 +506,20 @@ def scan_run(
         bool,
         typer.Option(
             "--authorize",
-            help="Assert you are authorized to test these targets (required).",
+            help="Operator attestation: you own/administer these hosts and accept "
+            "responsibility. Use --ownership-token for remote hosts to prove it.",
         ),
     ] = False,
+    ownership_token: Annotated[
+        str | None,
+        typer.Option(
+            "--ownership-token",
+            help="Token from 'vantage target verify' — authorizes by proven ownership.",
+        ),
+    ] = None,
+    method: Annotated[
+        str, typer.Option(help="Ownership proof method: http_file | dns_txt")
+    ] = "http_file",
     fmt: Annotated[str, typer.Option("--format", help="json|sarif|markdown")] = "markdown",
     out: Annotated[str | None, typer.Option(help="Write report to file")] = None,
     no_oss: Annotated[bool, typer.Option("--no-oss", help="Native engines only")] = False,
@@ -471,10 +540,11 @@ def scan_run(
     ] = False,
 ) -> None:
     """Run a scan against target(s) you are authorized to test."""
-    if not authorize:
+    if not authorize and not ownership_token:
         typer.secho(
-            "Refusing to scan without --authorize. Only test systems you own or are "
-            "explicitly authorized to assess.",
+            "Refusing to scan without authorization. Prove control of a remote host "
+            "with 'vantage target challenge/verify' then pass --ownership-token, or "
+            "use --authorize to attest you own/administer the host.",
             fg=typer.colors.RED,
         )
         raise typer.Exit(code=2)
@@ -492,6 +562,39 @@ def scan_run(
     )
     from vantage.findings import reporting
     from vantage.scope.engine import default_scope_rules_for
+
+    # Ownership-token path: prove control of every target live before scanning.
+    authz: AuthorizationRecord
+    if ownership_token:
+        from vantage.scope.verification import TargetVerifier
+
+        verifier = TargetVerifier()
+        verified_method: AuthorizationMethod | None = None
+        for target_url in url:
+            result = asyncio.run(verifier.verify(target_url, ownership_token, method))
+            if not result.verified or result.method is None:
+                typer.secho(
+                    f"Ownership NOT proven for {target_url}: {result.detail}",
+                    fg=typer.colors.RED,
+                )
+                raise typer.Exit(code=2)
+            verified_method = result.method
+            typer.secho(
+                f"Ownership proven for {target_url} ({result.method.value}).", fg=typer.colors.GREEN
+            )
+        assert verified_method is not None
+        authz = AuthorizationRecord(
+            method=verified_method,
+            verified_at=utcnow(),
+            verified_by="ownership-verification",
+            reference=ownership_token,
+        )
+    else:
+        authz = AuthorizationRecord(
+            method=AuthorizationMethod.SIGNED_ATTESTATION,
+            verified_at=utcnow(),
+            verified_by="cli --authorize",
+        )
 
     try:
         app_profile = ScanProfile(profile.lower())
@@ -521,11 +624,7 @@ def scan_run(
         name=url[0],
         base_urls=url,
         kind=ApplicationKind(kind.lower()) if kind else ApplicationKind.UNKNOWN,
-        authorization=AuthorizationRecord(
-            method=AuthorizationMethod.SIGNED_ATTESTATION,
-            verified_at=utcnow(),
-            verified_by="cli --authorize",
-        ),
+        authorization=authz,
     )
     target = target.model_copy(update={"scope_rules": default_scope_rules_for(target)})
     scan = Scan(
