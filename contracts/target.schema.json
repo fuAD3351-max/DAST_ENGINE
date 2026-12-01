@@ -267,6 +267,19 @@
     "tenant_id": {
       "title": "Tenant Id",
       "type": "string"
+    },
+    "verification_token": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Server-issued token the requester must publish on the host to prove control.",
+      "title": "Verification Token"
     }
   },
   "required": [
