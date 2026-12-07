@@ -149,6 +149,7 @@ async def install_model(
             ],
         )
     # Verify digest when the lock pins a real one.
+    verified = False
     if model.gguf_sha256 and not model.gguf_sha256.startswith("REPLACE_"):
         digest = _sha256(dest)
         if digest != model.gguf_sha256:
@@ -159,6 +160,10 @@ async def install_model(
                 f"SHA-256 mismatch: expected {model.gguf_sha256[:12]}…, got {digest[:12]}…",
                 [],
             )
-    return InstallResult(
-        ok=True, backend="llama_cpp", model=str(dest), detail="GGUF present and verified.", steps=[]
+        verified = True
+    detail = (
+        "GGUF present and SHA-256 verified."
+        if verified
+        else "GGUF present (unverified: no pinned SHA-256 in the model lock)."
     )
+    return InstallResult(ok=True, backend="llama_cpp", model=str(dest), detail=detail, steps=[])

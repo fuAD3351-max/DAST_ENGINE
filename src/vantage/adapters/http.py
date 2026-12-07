@@ -33,6 +33,9 @@ class FetchResult:
     elapsed_ms: float
     error: str | None = None
     out_of_scope: bool = False
+    # Individual Set-Cookie header values (the ``headers`` dict collapses
+    # duplicates, which would let a hardened cookie mask an insecure sibling).
+    set_cookies: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -145,6 +148,7 @@ class ScopedHttpClient(HttpClient):
                         headers={k: v for k, v in resp.headers.items()},
                         body=text,
                         elapsed_ms=(time.monotonic() - start) * 1000,
+                        set_cookies=list(resp.headers.get_list("set-cookie")),
                     )
             except Exception as exc:
                 return FetchResult(

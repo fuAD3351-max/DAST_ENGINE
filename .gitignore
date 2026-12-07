@@ -12,3 +12,6 @@ dist/
 .coverage
 htmlcov/
 /var/
+
+# Compiled Go egress-proxy binary (build artifact; built by CI/deploy from source)
+components/egress-proxy/egress-proxy

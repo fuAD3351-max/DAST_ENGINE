@@ -30,6 +30,26 @@ from vantage.domain import (
 )
 from vantage.findings import taxonomy
 
+_SENSITIVE_HEADERS = {
+    "set-cookie",
+    "cookie",
+    "authorization",
+    "proxy-authorization",
+    "www-authenticate",
+    "x-api-key",
+}
+
+
+def _safe_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Redact credential-bearing headers so evidence never re-leaks a session
+    token or API key into a persisted/serialized finding."""
+    return {k: ("<redacted>" if k.lower() in _SENSITIVE_HEADERS else v) for k, v in headers.items()}
+
+
+def _cookie_attributes(raw_cookie: str) -> set[str]:
+    """Lowercased attribute names of a single Set-Cookie value (after name=value)."""
+    return {p.strip().split("=", 1)[0].lower() for p in raw_cookie.split(";")[1:]}
+
 
 @dataclass(frozen=True)
 class HeaderSpec:
@@ -126,7 +146,9 @@ class HeadersAdapter(NativeAdapter):
                                 summary=f"{spec.header} absent",
                                 matched=[spec.header],
                                 response=HttpMessage(
-                                    status=res.status, url=res.url, headers=dict(res.headers)
+                                    status=res.status,
+                                    url=res.url,
+                                    headers=_safe_headers(res.headers),
                                 ),
                             )
                         ],
@@ -137,35 +159,48 @@ class HeadersAdapter(NativeAdapter):
     def _cookie_findings(
         self, request: EngineRunRequest, loc: Location, res: FetchResult
     ) -> list[Observation]:
-        raw = res.headers.get("set-cookie") or res.headers.get("Set-Cookie")
-        if not raw:
-            return []
-        lowered = raw.lower()
-        missing = [flag for flag in ("secure", "httponly", "samesite") if flag not in lowered]
-        if not missing:
-            return []
+        # Analyze each Set-Cookie individually. A merged header string would let
+        # one hardened cookie's attributes mask an insecure sibling cookie, and
+        # the attribute check must look only at the attribute section (after the
+        # first ';'), not the cookie value.
+        cookies = list(res.set_cookies)
+        if not cookies:
+            merged = res.headers.get("set-cookie") or res.headers.get("Set-Cookie")
+            if merged:
+                cookies = [merged]
         vc = taxonomy.BY_KEY["insecure_cookie"]
-        return [
-            self._new_observation(
-                request,
-                detector_id="cookie-flags",
-                title=f"Insecure cookie attributes: missing {', '.join(missing)}",
-                vuln_class=vc.key,
-                severity=Severity.LOW,
-                cwe=[614, 1004],
-                location=loc,
-                description="A Set-Cookie response is missing hardening attributes.",
-                remediation="Set Secure, HttpOnly and SameSite on session cookies.",
-                evidence=[
-                    Evidence(
-                        kind=EvidenceKind.HEADER_OBSERVATION,
-                        engine_id=self.engine_id,
-                        summary=f"Set-Cookie missing {missing}",
-                        matched=missing,
-                    )
-                ],
+        out: list[Observation] = []
+        for raw in cookies:
+            if not raw or "=" not in raw:
+                continue
+            name = raw.split("=", 1)[0].strip()
+            attrs = _cookie_attributes(raw)
+            missing = [flag for flag in ("secure", "httponly", "samesite") if flag not in attrs]
+            if not missing:
+                continue
+            out.append(
+                self._new_observation(
+                    request,
+                    detector_id=f"cookie-flags:{name}",
+                    title=f"Insecure cookie '{name}': missing {', '.join(missing)}",
+                    vuln_class=vc.key,
+                    severity=Severity.LOW,
+                    cwe=[614, 1004],
+                    location=loc,
+                    description=f"The cookie '{name}' is missing hardening attributes: "
+                    f"{', '.join(missing)}.",
+                    remediation="Set Secure, HttpOnly and SameSite on session cookies.",
+                    evidence=[
+                        Evidence(
+                            kind=EvidenceKind.HEADER_OBSERVATION,
+                            engine_id=self.engine_id,
+                            summary=f"Set-Cookie '{name}' missing {missing}",
+                            matched=missing,
+                        )
+                    ],
+                )
             )
-        ]
+        return out
 
     def _cors_findings(
         self, request: EngineRunRequest, loc: Location, res: FetchResult

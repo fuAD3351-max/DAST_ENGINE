@@ -96,5 +96,11 @@ class RiskEngine:
         )
 
     def apply(self, finding: UnifiedFinding) -> UnifiedFinding:
-        finding.risk_score = self.score(finding).score
+        breakdown = self.score(finding)
+        finding.risk_score = breakdown.score
+        # Surface the explainable breakdown on the finding rather than discarding
+        # it, so the score is "explainable with a factor breakdown" at every
+        # surface (API/report/UI) that renders the finding.
+        finding.risk_factors = dict(breakdown.factors)
+        finding.risk_notes = list(breakdown.notes)
         return finding

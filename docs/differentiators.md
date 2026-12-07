@@ -18,9 +18,10 @@ bundle**:
 - **Baseline-vs-observed differential** that establishes the behaviour.
 - **A reproduction recipe** the customer can run themselves — the result does
   not require trusting the scanner.
-- **A tamper-evident integrity digest** (SHA-256), and an **HMAC signature**
-  when an evidence-signing key is configured, so results are auditable and
-  court/compliance-grade.
+- **An integrity digest** (SHA-256) that detects accidental change, plus an
+  **HMAC signature** when an evidence-signing key is configured, which makes the
+  bundle tamper-evident and auditable (the digest alone is recomputable, so it
+  is not by itself a defence against deliberate tampering).
 - `--confirmed-only` produces the stakeholder view: **only findings that carry a
   confirmed/corroborated proof** — the "we don't drown you in false positives"
   deliverable.
@@ -34,10 +35,10 @@ correlation + independent validation + evidence bundling — the proprietary lay
 |---|---|---|
 | **Validation** | Report indicators as-is | Re-tests against a baseline; only `confirmed` when reproduced; demotes false positives |
 | **Correlation** | N tools → N overlapping alerts | One unified finding per weakness, with all contributing engines and evidence merged |
-| **Proof** | A log line | A reproducible, tamper-evident evidence bundle per finding |
+| **Proof** | A log line | A reproducible evidence bundle per finding (integrity-checksummed; tamper-evident when an HMAC signing key is configured) |
 | **Risk** | CVSS or nothing | Deterministic, explainable 0–100 score (impact × certainty × exposure) with factor breakdown |
 | **Planning** | You run each tool by hand | Capability-based, application-aware planning: the right tools per target, no duplicate traffic |
-| **Governance** | Your legal problem | A build gate that provably keeps GPL/AGPL/commercial code out of the shipped product |
+| **Governance** | Your legal problem | A build gate over the tracked inventory that blocks embedding RED-licensed components and fails on any unclassified license |
 | **AI** | — | On-prem LLM that prioritizes/explains/triages, annotating findings only — never inventing evidence |
 | **Deployment** | DIY | On-prem, Kali-native, air-gapped, signed evidence, CI/CD (SARIF), multi-language components |
 

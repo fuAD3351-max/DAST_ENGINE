@@ -202,8 +202,10 @@ class Orchestrator:
                 seeds = task.seed_urls
                 if stage.kind is StageKind.AUDIT and discovered:
                     seeds = _merge_seeds(task.seed_urls, discovered, MAX_FED_SEEDS)
-                obs = await self._run_engine(scan, target, adapter, task.capabilities, seeds, kb)
-                engines_run.append(task.engine_id)
+                ok, obs = await self._run_engine(
+                    scan, target, adapter, task.capabilities, seeds, kb
+                )
+                (engines_run if ok else engines_failed).append(task.engine_id)
                 all_obs.extend(obs)
                 _collect_discovered(obs, scope, discovered, MAX_DISCOVERED)
 
@@ -272,7 +274,10 @@ class Orchestrator:
         capabilities: Sequence[Capability],
         seed_urls: list[str],
         kb: RequestKnowledgeBase,
-    ) -> list[Observation]:
+    ) -> tuple[bool, list[Observation]]:
+        """Run one engine. Returns (ok, observations); ok is False when the
+        engine was unavailable or raised, so the caller records it as failed
+        rather than as a successful run that happened to find nothing."""
         meta = adapter.metadata()
         request = EngineRunRequest(
             scan_id=scan.id,
@@ -288,7 +293,7 @@ class Orchestrator:
             health = await adapter.health_check()
             if health.state.value == "unavailable":
                 logger.warning("engine %s unavailable: %s", meta.id, health.detail)
-                return []
+                return False, []
             prepared = await adapter.prepare_target(request)
             outcome = await adapter.execute_scan(prepared)
             raw = await adapter.collect_results(outcome)
@@ -296,7 +301,7 @@ class Orchestrator:
             await adapter.cleanup(prepared)
         except Exception:
             logger.exception("engine %s failed", meta.id)
-            return []
+            return False, []
 
         # Record coverage so later engines avoid duplicate work.
         for obs in observations:
@@ -308,7 +313,7 @@ class Orchestrator:
                 obs.location.parameter,
             )
             kb.mark(key, obs.vuln_class)
-        return observations
+        return True, observations
 
     def _merge_history(
         self, scan: Scan, target: Target, findings: list[UnifiedFinding]

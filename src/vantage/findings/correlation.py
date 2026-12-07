@@ -105,13 +105,18 @@ class CorrelationEngine:
         engines = {o.engine_id for o in group}
         detectors = sorted({f"{o.engine_id}:{o.detector_id}" for o in group})
         severity = Severity.max(*(o.severity for o in group))
+        # The validation engine is authoritative, and symmetrically so: a single
+        # CONFIRMED verdict confirms the finding, so a single FALSE_POSITIVE
+        # verdict refutes it. (Previously refute required ALL observations to be
+        # FP, so one validator FP was overridden by raw multi-engine agreement.)
         any_confirmed = any(o.confidence is Confidence.CONFIRMED for o in group)
-        any_fp = all(o.confidence is Confidence.FALSE_POSITIVE for o in group)
-        confidence = (
-            Confidence.FALSE_POSITIVE
-            if any_fp
-            else _confidence_from_engines(engines, any_confirmed)
-        )
+        any_fp = any(o.confidence is Confidence.FALSE_POSITIVE for o in group)
+        if any_confirmed:
+            confidence = Confidence.CONFIRMED
+        elif any_fp:
+            confidence = Confidence.FALSE_POSITIVE
+        else:
+            confidence = _confidence_from_engines(engines, any_confirmed)
 
         # De-duplicate evidence across engines by content digest.
         seen: set[str] = set()

@@ -232,7 +232,12 @@ def create_api(vantage_app: Any | None = None, *, tenant: str = "default") -> Fa
             import json
 
             return json.loads(reporting.to_json(report))
-        return PlainTextResponse(reporting.render(report, fmt))
+        try:
+            rendered = reporting.render(report, fmt)
+        except ValueError as exc:
+            # Unknown format is a client error, not a server crash.
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return PlainTextResponse(rendered)
 
     api.dependency_overrides[get_app_state] = app_  # allow tests to introspect
     return api

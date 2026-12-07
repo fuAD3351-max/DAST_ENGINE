@@ -54,9 +54,33 @@ class FakeSandboxRunner(SandboxRunner):
         )
 
 
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+
+
+def _scoped_egress_unconfigured(spec: ContainerSpec, proxy_url: str | None) -> SandboxResult | None:
+    """Fail closed: an engine asked to use scoped egress but with no egress proxy
+    configured would reach the network directly, bypassing scope entirely. Refuse
+    to run it rather than allow unscoped egress."""
+    if spec.network is NetworkMode.SCOPED_EGRESS and not proxy_url:
+        return SandboxResult(
+            exit_code=126,
+            timed_out=False,
+            stdout=b"",
+            stderr=(
+                b"refusing to run engine: network=scoped_egress but no scope-enforcing "
+                b"egress proxy is configured; running would bypass scope. Configure the "
+                b"proxy (runner proxy_url) before dispatching network engines."
+            ),
+            output_files={},
+            duration_seconds=0.0,
+        )
+    return None
+
+
 class DockerSandboxRunner(SandboxRunner):
-    def __init__(self, docker_bin: str = "docker") -> None:
+    def __init__(self, docker_bin: str = "docker", *, proxy_url: str | None = None) -> None:
         self._docker = docker_bin
+        self._proxy_url = proxy_url
 
     async def available(self) -> bool:
         if shutil.which(self._docker) is None:
@@ -99,10 +123,15 @@ class DockerSandboxRunner(SandboxRunner):
         if spec.network is NetworkMode.NONE:
             argv += ["--network", "none"]
         else:
-            # Scoped egress: attach to the dedicated proxy network and force all
-            # traffic through the scope-enforcing proxy via env vars. The proxy
-            # itself re-checks every request against the ScopeEngine.
+            # Scoped egress: attach to the dedicated proxy network AND force all
+            # traffic through the scope-enforcing proxy via proxy env vars (not
+            # just the per-tool -proxy flag). The proxy re-checks every request
+            # against the ScopeEngine. Without a configured proxy, run() already
+            # failed closed, so self._proxy_url is set here.
             argv += ["--network", "vantage-egress"]
+            for key in _PROXY_ENV_KEYS:
+                argv += ["--env", f"{key}={self._proxy_url}"]
+            argv += ["--env", "NO_PROXY=", "--env", "no_proxy="]
         for k, v in spec.env.items():
             argv += ["--env", f"{k}={v}"]
         argv.append(spec.image)
@@ -110,6 +139,9 @@ class DockerSandboxRunner(SandboxRunner):
         return argv
 
     async def run(self, spec: ContainerSpec) -> SandboxResult:
+        refusal = _scoped_egress_unconfigured(spec, self._proxy_url)
+        if refusal is not None:
+            return refusal
         argv = self._build_argv(spec)
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -162,8 +194,9 @@ class LocalSubprocessRunner(SandboxRunner):
     by the operator via configuration.
     """
 
-    def __init__(self, *, allow_missing: bool = True) -> None:
+    def __init__(self, *, allow_missing: bool = True, proxy_url: str | None = None) -> None:
         self._allow_missing = allow_missing
+        self._proxy_url = proxy_url
 
     async def available(self) -> bool:
         return True
@@ -179,6 +212,10 @@ class LocalSubprocessRunner(SandboxRunner):
     async def run(self, spec: ContainerSpec) -> SandboxResult:
         import os
         import tempfile
+
+        refusal = _scoped_egress_unconfigured(spec, self._proxy_url)
+        if refusal is not None:
+            return refusal
 
         path = self._resolve(spec)
         if path is None:
@@ -199,6 +236,13 @@ class LocalSubprocessRunner(SandboxRunner):
             args = [self._rewrite(a, spec, workdir, outdir) for a in spec.args]
 
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": workdir}
+            if spec.network is NetworkMode.SCOPED_EGRESS and self._proxy_url:
+                # Force every library/tool through the scope-enforcing proxy, not
+                # only tools that honour a dedicated -proxy flag.
+                for key in _PROXY_ENV_KEYS:
+                    env[key] = self._proxy_url
+                env["NO_PROXY"] = ""
+                env["no_proxy"] = ""
             env.update(spec.env)
 
             proc = await asyncio.create_subprocess_exec(
@@ -240,7 +284,15 @@ class LocalSubprocessRunner(SandboxRunner):
 
     @staticmethod
     def _rewrite(arg: str, spec: ContainerSpec, workdir: str, outdir: str) -> str:
-        return arg.replace(spec.output_dir, outdir).replace(spec.workdir, workdir)
+        # Only rewrite an arg that IS the token dir or a path beneath it, never a
+        # substring inside another value (e.g. "/out" must not corrupt a target
+        # URL like "https://host/output/..." or a flag containing "/work").
+        for token, real in ((spec.output_dir, outdir), (spec.workdir, workdir)):
+            if arg == token:
+                return real
+            if arg.startswith(token + "/"):
+                return real + arg[len(token) :]
+        return arg
 
 
 def _rlimit_preexec(limits: ResourceLimits) -> Callable[[], None] | None:

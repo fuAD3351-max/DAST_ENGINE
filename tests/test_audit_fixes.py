@@ -10,15 +10,26 @@ import hashlib
 
 import pytest
 
+from vantage.adapters.http import FetchResult
+from vantage.adapters.native.headers import HeadersAdapter, _cookie_attributes, _safe_headers
 from vantage.domain import (
     Confidence,
+    Evidence,
+    EvidenceKind,
+    HttpMessage,
     Location,
+    NetworkMode,
     Observation,
+    ResourceLimits,
     Severity,
     UnifiedFinding,
 )
 from vantage.domain.target import ScopeRule, ScopeRuleKind
+from vantage.engines.adapter import ContainerSpec
+from vantage.engines.sandbox import LocalSubprocessRunner
+from vantage.findings.correlation import CorrelationEngine
 from vantage.findings.proof import ProofEngine, _canonical
+from vantage.findings.risk import RiskEngine
 from vantage.governance.policy import LicensePolicy
 from vantage.scan.validation import Prober, ProbeResponse, ValidationEngine
 from vantage.scope.engine import ScopeEngine
@@ -197,3 +208,143 @@ async def test_insecure_cookie_missing_only_samesite_still_confirmed() -> None:
         _obs("insecure_cookie"), _CookieProber("sid=x; Secure; HttpOnly")
     )
     assert out.confidence is Confidence.CONFIRMED
+
+
+# --------------------------------------------------------------------------- #
+# finding.py — evidence de-duplication (medium)                                #
+# --------------------------------------------------------------------------- #
+def test_evidence_digest_distinguishes_body_and_data() -> None:
+    def ev(body: str, data: dict) -> Evidence:
+        return Evidence(
+            kind=EvidenceKind.HTTP_EXCHANGE,
+            engine_id="e",
+            summary="same summary",
+            response=HttpMessage(status=200, url="https://h/x", body=body),
+            data=data,
+        )
+
+    a = ev("alpha", {"k": 1})
+    b = ev("beta", {"k": 1})
+    c = ev("alpha", {"k": 2})
+    assert a.digest() != b.digest()  # differ only by body
+    assert a.digest() != c.digest()  # differ only by data
+    assert a.digest() == ev("alpha", {"k": 1}).digest()  # identical -> dedup
+
+
+# --------------------------------------------------------------------------- #
+# correlation.py — validator FALSE_POSITIVE is authoritative (medium)          #
+# --------------------------------------------------------------------------- #
+def _cobs(engine: str, confidence: Confidence) -> Observation:
+    return Observation(
+        scan_id="s",
+        run_id="r",
+        engine_id=engine,
+        engine_version="1",
+        detector_id=f"{engine}-d",
+        title="XSS",
+        vuln_class="xss",
+        severity=Severity.HIGH,
+        confidence=confidence,
+        location=Location(scheme="https", host="h.example.com", port=443, path="/x", method="GET"),
+        evidence=[],
+    )
+
+
+def test_validator_false_positive_overrides_multi_engine_agreement() -> None:
+    merged = CorrelationEngine("t", "s", "tg").correlate(
+        [_cobs("zap", Confidence.FALSE_POSITIVE), _cobs("nuclei", Confidence.TENTATIVE)]
+    )
+    assert len(merged) == 1
+    assert merged[0].confidence is Confidence.FALSE_POSITIVE
+
+
+# --------------------------------------------------------------------------- #
+# native/headers.py — redaction + per-cookie analysis (medium)                 #
+# --------------------------------------------------------------------------- #
+def test_safe_headers_redacts_credentials() -> None:
+    safe = _safe_headers({"Set-Cookie": "sid=secret", "Authorization": "Bearer x", "Server": "n"})
+    assert safe["Set-Cookie"] == "<redacted>"
+    assert safe["Authorization"] == "<redacted>"
+    assert safe["Server"] == "n"
+
+
+def test_cookie_findings_flag_each_cookie_independently() -> None:
+    loc = Location(scheme="https", host="h.example.com", port=443, path="/", method="GET")
+    res = FetchResult(
+        url="https://h.example.com/",
+        status=200,
+        headers={},
+        body="",
+        elapsed_ms=1.0,
+        set_cookies=["good=1; Secure; HttpOnly; SameSite=Lax", "bad=2; Path=/"],
+    )
+    findings = HeadersAdapter()._cookie_findings(_dummy_request(), loc, res)
+    titles = " ".join(f.title for f in findings)
+    assert "bad" in titles  # the insecure cookie is flagged
+    assert "good" not in titles  # a hardened sibling does not mask it, nor is it flagged
+
+
+def test_cookie_attributes_ignores_value() -> None:
+    # "secure" appearing in the VALUE must not count as the Secure attribute.
+    assert "secure" not in _cookie_attributes("token=make-it-secure; HttpOnly")
+
+
+# --------------------------------------------------------------------------- #
+# sandbox.py — scoped egress fail-closed + path-only rewrite (high/medium)     #
+# --------------------------------------------------------------------------- #
+async def test_scoped_egress_without_proxy_fails_closed() -> None:
+    spec = ContainerSpec(
+        image="",
+        args=[],
+        network=NetworkMode.SCOPED_EGRESS,
+        limits=ResourceLimits(timeout_seconds=10),
+        binary="echo",
+    )
+    result = await LocalSubprocessRunner().run(spec)  # no proxy configured
+    assert result.exit_code == 126
+    assert b"scoped_egress" in result.stderr
+
+
+def test_rewrite_only_touches_path_tokens() -> None:
+    spec = ContainerSpec(image="", args=[], network=NetworkMode.NONE, limits=ResourceLimits())
+    rw = LocalSubprocessRunner._rewrite
+    assert rw("/out", spec, "/W", "/O") == "/O"
+    assert rw("/out/report.json", spec, "/W", "/O") == "/O/report.json"
+    # A URL that merely contains the token must be left untouched.
+    assert rw("https://host/output/x", spec, "/W", "/O") == "https://host/output/x"
+    assert rw("https://host/out/x", spec, "/W", "/O") == "https://host/out/x"
+
+
+# --------------------------------------------------------------------------- #
+# risk.py — explainable breakdown is exposed (low)                             #
+# --------------------------------------------------------------------------- #
+def test_risk_breakdown_is_exposed_on_finding() -> None:
+    f = UnifiedFinding(
+        tenant_id="t",
+        scan_id="s",
+        target_id="tg",
+        fingerprint="fp",
+        title="x",
+        category="xss",
+        severity=Severity.HIGH,
+        confidence=Confidence.CONFIRMED,
+        host="h",
+        port=443,
+        endpoint="/x",
+    )
+    out = RiskEngine().apply(f)
+    assert out.risk_score > 0
+    assert out.risk_factors  # factor breakdown surfaced, not discarded
+    assert "severity_base" in out.risk_factors
+
+
+def _dummy_request():
+    from vantage.domain import Capability, EngineRunRequest
+
+    return EngineRunRequest(
+        scan_id="s",
+        tenant_id="t",
+        engine_id="vantage-headers",
+        capabilities=[Capability.ANALYSIS_HEADERS],
+        seed_urls=["https://h.example.com/"],
+    )

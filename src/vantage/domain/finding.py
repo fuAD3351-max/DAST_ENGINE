@@ -10,6 +10,7 @@ for debugging but is never shown to users as the finding itself.
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime
 from enum import StrEnum
 from typing import Any
@@ -61,16 +62,31 @@ class Evidence(VantageModel):
     captured_at: datetime = Field(default_factory=utcnow)
 
     def digest(self) -> str:
-        """Stable content hash used for evidence de-duplication."""
+        """Stable content hash used for evidence de-duplication.
+
+        Includes the distinguishing content (request/response bodies, headers and
+        the structured ``data`` map), not just kind/summary/url/status — two
+        pieces of evidence that differ only in body or data are genuinely
+        different and must not collapse into one.
+        """
         h = hashlib.sha256()
         h.update(self.kind.value.encode())
         h.update(self.summary.encode())
         for m in sorted(self.matched):
+            h.update(b"\x00m:")
             h.update(m.encode())
-        if self.request is not None:
-            h.update(f"{self.request.method} {self.request.url}".encode())
-        if self.response is not None and self.response.status is not None:
-            h.update(str(self.response.status).encode())
+        for label, msg in (("req", self.request), ("resp", self.response)):
+            if msg is None:
+                continue
+            h.update(f"\x00{label}:{msg.method or ''} {msg.url or ''} {msg.status or ''}".encode())
+            for k in sorted(msg.headers):
+                h.update(f"\x00h:{k}={msg.headers[k]}".encode())
+            if msg.body is not None:
+                h.update(b"\x00b:")
+                h.update(msg.body.encode("utf-8", "replace"))
+        if self.data:
+            h.update(b"\x00d:")
+            h.update(json.dumps(self.data, sort_keys=True, default=str).encode("utf-8", "replace"))
         return h.hexdigest()
 
 
@@ -142,6 +158,12 @@ class UnifiedFinding(VantageModel):
     severity: Severity
     confidence: Confidence
     risk_score: float = Field(default=0.0, ge=0.0, le=100.0)
+    risk_factors: dict[str, float] = Field(
+        default_factory=dict, description="Explainable 0-100 risk factor breakdown"
+    )
+    risk_notes: list[str] = Field(
+        default_factory=list, description="Human-readable rationale for the risk score"
+    )
     cwe: list[int] = Field(default_factory=list)
     owasp: list[str] = Field(default_factory=list)
     host: str

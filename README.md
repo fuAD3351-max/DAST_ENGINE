@@ -28,9 +28,9 @@ detection behind a uniform adapter boundary:
 - **Validation Engine** — baseline/differential re-verification; confidence, not noise.
 - **Correlation Engine** — merges multi-engine observations into one unified finding.
 - **Risk Engine** — deterministic, explainable 0–100 scoring.
-- **License Governance** — a build gate that blocks GPL/AGPL/commercial code from being embedded.
+- **License Governance** — a build gate over the tracked third-party inventory that blocks embedding RED-licensed (GPL/AGPL/custom) components recorded there, and fails on any unclassified license.
 - **On-prem AI layer** — a local LLM (Qwen2.5/Qwen3 Apache-2.0 via llama.cpp or Ollama) *above* the engines that prioritizes, explains and triages findings; annotates only, never invents evidence; installed with the product (`vantage ai install`).
-- **Proof-of-Vulnerability** — every finding carries a reproducible, tamper-evident (optionally HMAC-signed) evidence bundle with a verdict (confirmed/corroborated/reported/disputed); `--confirmed-only` gives the low-false-positive view. **This is the authentic result raw scanners don't provide** — see `docs/differentiators.md`.
+- **Proof-of-Vulnerability** — every finding carries a reproducible evidence bundle with a verdict (confirmed/corroborated/reported/disputed). The bundle always carries an integrity checksum (detects accidental change); it becomes **tamper-evident** when an evidence signing key is configured (HMAC). `--confirmed-only` gives the low-false-positive view. **This is the authentic result raw scanners don't provide** — see `docs/differentiators.md`.
 
 Engines are selected by **capability**, so any engine can be swapped without
 touching planning, correlation, risk or reporting.

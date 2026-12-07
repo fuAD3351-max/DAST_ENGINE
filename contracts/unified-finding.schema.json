@@ -330,6 +330,22 @@
       "title": "Remediation",
       "type": "string"
     },
+    "risk_factors": {
+      "additionalProperties": {
+        "type": "number"
+      },
+      "description": "Explainable 0-100 risk factor breakdown",
+      "title": "Risk Factors",
+      "type": "object"
+    },
+    "risk_notes": {
+      "description": "Human-readable rationale for the risk score",
+      "items": {
+        "type": "string"
+      },
+      "title": "Risk Notes",
+      "type": "array"
+    },
     "risk_score": {
       "default": 0.0,
       "maximum": 100.0,
